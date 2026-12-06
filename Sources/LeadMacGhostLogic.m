@@ -78,7 +78,10 @@ static NSData *LeadTLEmptyVectorData(void) {
 
 static BOOL LeadBoolDefault(NSUserDefaults *defaults, NSString *key, BOOL fallback) {
     id val = [defaults objectForKey:key];
-    return val ? [val boolValue] : fallback;
+    if (val && [val respondsToSelector:@selector(boolValue)]) {
+        return [val boolValue];
+    }
+    return fallback;
 }
 
 LeadMacGhostConfig LeadMacLoadGhostConfig(NSUserDefaults * _Nullable defaults) {
@@ -133,13 +136,13 @@ LeadMacGhostDecision *LeadMacEvaluateOutgoingPayload(NSData * _Nullable payload,
 
     switch (functionID) {
         case kLeadTLAccountUpdateStatus: {
-            if (!config.hideOnline || payload.length < 8) break;
+            if (!config.hideOnline || payload.length != 8) break;
             uint32_t offlineFlag = 0;
-            [payload getBytes:&offlineFlag range:NSMakeRange(payload.length - 4, 4)];
+            [payload getBytes:&offlineFlag range:NSMakeRange(4, 4)];
             if (offlineFlag == kLeadTLBoolFalse) {
                 NSMutableData *patched = [payload mutableCopy];
                 uint32_t trueCtor = kLeadTLBoolTrue;
-                [patched replaceBytesInRange:NSMakeRange(payload.length - 4, 4)
+                [patched replaceBytesInRange:NSMakeRange(4, 4)
                                    withBytes:&trueCtor
                                       length:sizeof(trueCtor)];
                 return [LeadMacGhostDecision rewriteWithFunctionID:functionID name:name payload:patched];

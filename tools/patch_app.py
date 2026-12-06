@@ -58,18 +58,15 @@ def load_commands(data: bytearray, base: int):
     return ncmds, sizeofcmds, commands
 
 
-def dylib_name(data: bytearray, offset: int) -> str:
+def dylib_name(data: bytearray, offset: int, cmdsize: int) -> str:
     name_offset = struct.unpack_from("<I", data, offset + 8)[0]
-    raw = data[offset + name_offset :]
-    return raw[: raw.index(b"\0")].decode("utf-8")
+    raw = bytes(data[offset + name_offset : offset + cmdsize])
+    return raw.split(b"\0", 1)[0].decode("utf-8")
 
 
-def linked_dylibs(data: bytearray):
-    names = []
-    for base, _ in slices(data):
-        _, _, commands = load_commands(data, base)
-        names.extend(dylib_name(data, off) for cmd, off, _ in commands if cmd in DYLIB_COMMANDS)
-    return names
+def slice_linked_dylibs(data: bytearray, base: int):
+    _, _, commands = load_commands(data, base)
+    return [dylib_name(data, off, size) for cmd, off, size in commands if cmd in DYLIB_COMMANDS]
 
 
 def free_header_space(data: bytearray, base: int, sizeofcmds: int, commands) -> int:
@@ -88,33 +85,37 @@ def free_header_space(data: bytearray, base: int, sizeofcmds: int, commands) -> 
     return first - (32 + sizeofcmds)
 
 
-def add_weak_dylib(data: bytearray, load_path: str):
+def add_weak_dylib_to_slice(data: bytearray, base: int, load_path: str):
     name = load_path.encode("utf-8") + b"\0"
     size = (24 + len(name) + 7) & ~7
-    command = struct.pack("<IIIIII", LC_LOAD_WEAK_DYLIB, size, 24, 2, 0x10000, 0x10000) + name
+    command = struct.pack("<IIIIII", LC_LOAD_WEAK_DYLIB, size, 24, 2, 0, 0) + name
     command += b"\0" * (size - len(command))
-    for base, _ in slices(data):
-        ncmds, sizeofcmds, commands = load_commands(data, base)
-        avail = free_header_space(data, base, sizeofcmds, commands)
-        if avail < size:
-            raise PatchError(f"not enough Mach-O header padding ({avail} < {size})")
-        end = base + 32 + sizeofcmds
-        data[end : end + size] = command
-        struct.pack_into("<II", data, base + 16, ncmds + 1, sizeofcmds + size)
+    ncmds, sizeofcmds, commands = load_commands(data, base)
+    avail = free_header_space(data, base, sizeofcmds, commands)
+    if avail < size:
+        raise PatchError(f"not enough Mach-O header padding ({avail} < {size})")
+    end = base + 32 + sizeofcmds
+    data[end : end + size] = command
+    struct.pack_into("<II", data, base + 16, ncmds + 1, sizeofcmds + size)
 
 
 def patch_binary(binary_path: str, load_path: str) -> str:
     with open(binary_path, "rb") as f:
         data = bytearray(f.read())
-    target_basename = os.path.basename(load_path).lower()
-    if any(os.path.basename(n).lower() == target_basename for n in linked_dylibs(data)):
-        return f"{os.path.basename(load_path)} already linked"
-    add_weak_dylib(data, load_path)
+    patched_slices = 0
+    for base, _ in slices(data):
+        existing = slice_linked_dylibs(data, base)
+        if load_path in existing:
+            continue
+        add_weak_dylib_to_slice(data, base, load_path)
+        patched_slices += 1
+    if patched_slices == 0:
+        return f"{load_path} already linked"
     mode = os.stat(binary_path).st_mode
     with open(binary_path, "wb") as f:
         f.write(data)
     os.chmod(binary_path, mode)
-    return f"linked {load_path}"
+    return f"linked {load_path} ({patched_slices} slice(s))"
 
 
 def run(cmd):
@@ -149,6 +150,11 @@ def resign_copy(app_path: str, dylib_dst: str):
             os.unlink(ent_path)
 
 
+def is_forbidden_path(path: str) -> bool:
+    real = os.path.realpath(path)
+    return real in FORBIDDEN_ORIGINALS or real.startswith("/Applications/")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Patch a working copy of Telegram.app with LeadMac.dylib.")
     parser.add_argument("--app", default="build/Telegram-Lead.app", help="Path to working copy of Telegram.app")
@@ -158,7 +164,7 @@ def main():
     args = parser.parse_args()
 
     app_path = os.path.realpath(args.app)
-    if app_path in FORBIDDEN_ORIGINALS or app_path.startswith("/Applications/"):
+    if is_forbidden_path(app_path):
         sys.exit(f"refusing to patch original app under /Applications: {app_path}")
     if not os.path.isdir(app_path):
         sys.exit(f"app bundle not found: {app_path}")
@@ -169,6 +175,8 @@ def main():
     with open(info_path, "rb") as f:
         info = plistlib.load(f)
     exec_path = os.path.join(app_path, "Contents", "MacOS", info["CFBundleExecutable"])
+    if is_forbidden_path(exec_path):
+        sys.exit(f"refusing to patch executable under /Applications: {exec_path}")
     if not os.path.isfile(exec_path):
         sys.exit(f"executable not found: {exec_path}")
 

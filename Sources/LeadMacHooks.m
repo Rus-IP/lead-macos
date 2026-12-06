@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <fcntl.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/time.h>
@@ -67,6 +68,15 @@ static dispatch_queue_t LeadMacLogQueue(void) {
     return q;
 }
 
+static dispatch_queue_t LeadMacCompletionQueue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        q = dispatch_queue_create("ru.leadmac.completion", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
 static void LeadMacLog(NSString *tag, NSString *message, BOOL sync) {
     NSString *line = [NSString stringWithFormat:@"[%@] %@", tag, message];
     NSLog(@"%@", line);
@@ -81,21 +91,22 @@ static void LeadMacLog(NSString *tag, NSString *message, BOOL sync) {
              tmBuf.tm_hour, tmBuf.tm_min, tmBuf.tm_sec, (int)(tv.tv_usec / 1000));
     NSString *stamped = [NSString stringWithFormat:@"%s %@\n", ts, line];
     NSData *data = [stamped dataUsingEncoding:NSUTF8StringEncoding];
-    if (!data) return;
+    if (!data || data.length == 0) return;
 
     dispatch_block_t writeBlock = ^{
-        NSString *filePath = LeadMacLogFilePath();
-        NSFileManager *fm = [NSFileManager defaultManager];
-        if (![fm fileExistsAtPath:filePath]) {
-            [data writeToFile:filePath atomically:YES];
-            return;
+        const char *cpath = LeadMacLogFilePath().fileSystemRepresentation;
+        if (!cpath) return;
+        int fd = open(cpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd < 0) return;
+        const uint8_t *bytes = (const uint8_t *)data.bytes;
+        size_t remaining = (size_t)data.length;
+        while (remaining > 0) {
+            ssize_t written = write(fd, bytes, remaining);
+            if (written <= 0) break;
+            bytes += written;
+            remaining -= (size_t)written;
         }
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:filePath];
-        if (fh) {
-            [fh seekToEndOfFile];
-            [fh writeData:data];
-            [fh closeFile];
-        }
+        close(fd);
     };
 
     if (sync) {
@@ -105,18 +116,37 @@ static void LeadMacLog(NSString *tag, NSString *message, BOOL sync) {
     }
 }
 
+static BOOL LeadStringLooksGhostRelevant(NSString *str) {
+    if (!str.length) return NO;
+    static NSArray<NSString *> *needles;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        needles = @[
+            @"updatestatus",
+            @"typing",
+            @"readhistory",
+            @"readdiscussion",
+            @"readmessagecontents",
+            @"readstories",
+            @"incrementstoryviews"
+        ];
+    });
+    for (NSString *needle in needles) {
+        if ([str rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static BOOL LeadMetadataLooksGhostRelevant(id metadata, id shortMetadata) {
-    NSString *desc = [shortMetadata isKindOfClass:[NSString class]] ? (NSString *)shortMetadata :
-                     ([metadata isKindOfClass:[NSString class]] ? (NSString *)metadata : nil);
-    if (!desc.length) return NO;
-    NSString *low = desc.lowercaseString;
-    return [low containsString:@"updatestatus"] ||
-           [low containsString:@"typing"] ||
-           [low containsString:@"readhistory"] ||
-           [low containsString:@"readdiscussion"] ||
-           [low containsString:@"readmessagecontents"] ||
-           [low containsString:@"readstories"] ||
-           [low containsString:@"incrementstoryviews"];
+    if ([shortMetadata isKindOfClass:[NSString class]] && LeadStringLooksGhostRelevant((NSString *)shortMetadata)) {
+        return YES;
+    }
+    if ([metadata isKindOfClass:[NSString class]] && LeadStringLooksGhostRelevant((NSString *)metadata)) {
+        return YES;
+    }
+    return NO;
 }
 
 // Original IMP storage
@@ -129,30 +159,36 @@ static void LeadSwizzledSetPayload(id self, SEL _cmd,
                                    id shortMetadata,
                                    id (^responseParser)(NSData *)) {
     NSData *effectivePayload = payload;
-    objc_setAssociatedObject(self, kLeadFakeResponseKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(self, kLeadDecisionLabelKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(self, kLeadFakeResponseKey, nil, OBJC_ASSOCIATION_RETAIN);
+    objc_setAssociatedObject(self, kLeadDecisionLabelKey, nil, OBJC_ASSOCIATION_COPY);
 
     if (payload && payload.length >= 4) {
-        LeadMacGhostConfig cfg = LeadMacLoadGhostConfig(nil);
-        LeadMacGhostDecision *decision = LeadMacEvaluateOutgoingPayload(payload, cfg);
+        int32_t functionID = 0;
+        [payload getBytes:&functionID length:sizeof(functionID)];
 
-        if (decision.action == LeadMacGhostActionRewritePayload && decision.replacementPayload) {
-            effectivePayload = decision.replacementPayload;
-            long long n = atomic_fetch_add(&sLeadRewrittenRequests, 1) + 1;
+        if (LeadMacKnownMethodName(functionID) != nil) {
+            LeadMacGhostConfig cfg = LeadMacLoadGhostConfig(nil);
+            LeadMacGhostDecision *decision = LeadMacEvaluateOutgoingPayload(payload, cfg);
+
+            if (decision.action == LeadMacGhostActionRewritePayload && decision.replacementPayload) {
+                effectivePayload = decision.replacementPayload;
+                long long n = atomic_fetch_add(&sLeadRewrittenRequests, 1) + 1;
+                LeadMacLog(@"LeadMacDiag:ghost",
+                           [NSString stringWithFormat:@"REWRITE %@ (ctor=0x%08x -> offline) count=%lld",
+                            decision.methodName, (uint32_t)decision.functionID, n],
+                           NO);
+            } else if (decision.action == LeadMacGhostActionFakeResponse && decision.fakeResponseData) {
+                objc_setAssociatedObject(self, kLeadFakeResponseKey, decision.fakeResponseData, OBJC_ASSOCIATION_RETAIN);
+                objc_setAssociatedObject(self, kLeadDecisionLabelKey,
+                                         [NSString stringWithFormat:@"%@ (0x%08x)", decision.methodName, (uint32_t)decision.functionID],
+                                         OBJC_ASSOCIATION_COPY);
+            }
+        } else if (LeadMetadataLooksGhostRelevant(metadata, shortMetadata)) {
+            // Diagnostic catch-all: detects any TL constructor ID shift without logging peer/message IDs
+            NSString *shortTag = [shortMetadata isKindOfClass:[NSString class]] ? (NSString *)shortMetadata : @"<non-string>";
             LeadMacLog(@"LeadMacDiag:ghost",
-                       [NSString stringWithFormat:@"REWRITE %@ (ctor=0x%08x -> offline) count=%lld",
-                        decision.methodName, (uint32_t)decision.functionID, n],
-                       NO);
-        } else if (decision.action == LeadMacGhostActionFakeResponse && decision.fakeResponseData) {
-            objc_setAssociatedObject(self, kLeadFakeResponseKey, decision.fakeResponseData, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(self, kLeadDecisionLabelKey,
-                                     [NSString stringWithFormat:@"%@ (0x%08x)", decision.methodName, (uint32_t)decision.functionID],
-                                     OBJC_ASSOCIATION_COPY_NONATOMIC);
-        } else if (!LeadMacKnownMethodName(decision.functionID) && LeadMetadataLooksGhostRelevant(metadata, shortMetadata)) {
-            // Diagnostic catch-all: detects any TL constructor ID shift on macOS 13.4.0
-            LeadMacLog(@"LeadMacDiag:ghost",
-                       [NSString stringWithFormat:@"UNMATCHED_META ctor=0x%08x meta=%@ short=%@",
-                        (uint32_t)decision.functionID, metadata, shortMetadata],
+                       [NSString stringWithFormat:@"UNMATCHED_META ctor=0x%08x short=%@",
+                        (uint32_t)functionID, shortTag],
                        NO);
         }
     }
@@ -174,30 +210,43 @@ static void LeadSwizzledAddRequest(id self, SEL _cmd, id request) {
     NSData *fakeData = request ? objc_getAssociatedObject(request, kLeadFakeResponseKey) : nil;
     if (fakeData) {
         NSString *label = objc_getAssociatedObject(request, kLeadDecisionLabelKey) ?: @"unknown";
+        objc_setAssociatedObject(request, kLeadFakeResponseKey, nil, OBJC_ASSOCIATION_RETAIN);
+        objc_setAssociatedObject(request, kLeadDecisionLabelKey, nil, OBJC_ASSOCIATION_COPY);
+
         long long blocked = atomic_fetch_add(&sLeadBlockedRequests, 1) + 1;
         LeadMacLog(@"LeadMacDiag:ghost",
                    [NSString stringWithFormat:@"BLOCK %@ (fake=%luB) blocked=%lld",
                     label, (unsigned long)fakeData.length, blocked],
                    NO);
 
-        @try {
-            LeadMTRequest *req = (LeadMTRequest *)request;
-            void (^completed)(id, id, id) = req.completed;
-            id (^parser)(NSData *) = req.responseParser;
-            if (completed) {
-                Class infoClass = objc_getClass("MTRequestResponseInfo");
-                id info = nil;
-                if (infoClass) {
-                    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-                    info = [(LeadMTRequestResponseInfo *)[infoClass alloc] initWithNetworkType:1
-                                                                                     timestamp:now
-                                                                                      duration:0.045];
+        LeadMTRequest *req = (LeadMTRequest *)request;
+        void (^completed)(id, id, id) = [req.completed copy];
+        id (^parser)(NSData *) = [req.responseParser copy];
+
+        if (completed) {
+            dispatch_async(LeadMacCompletionQueue(), ^{
+                @try {
+                    Class infoClass = objc_getClass("MTRequestResponseInfo");
+                    id info = nil;
+                    SEL infoSel = @selector(initWithNetworkType:timestamp:duration:);
+                    if (infoClass && [infoClass instancesRespondToSelector:infoSel]) {
+                        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+                        info = [(LeadMTRequestResponseInfo *)[infoClass alloc] initWithNetworkType:1
+                                                                                         timestamp:now
+                                                                                          duration:0.045];
+                    }
+                    id parsed = parser ? parser(fakeData) : fakeData;
+                    if (parser && !parsed) {
+                        LeadMacLog(@"LeadMacDiag:ghost",
+                                   [NSString stringWithFormat:@"PARSE_NIL %@ (fake=%luB)",
+                                    label, (unsigned long)fakeData.length],
+                                   NO);
+                    }
+                    completed(parsed, info, nil);
+                } @catch (NSException *ex) {
+                    LeadMacLog(@"LeadMac", [NSString stringWithFormat:@"Exception faking response (%@): %@", label, ex], NO);
                 }
-                id parsed = parser ? parser(fakeData) : fakeData;
-                completed(parsed, info, nil);
-            }
-        } @catch (NSException *ex) {
-            LeadMacLog(@"LeadMac", [NSString stringWithFormat:@"Exception faking response: %@", ex], NO);
+            });
         }
         return;
     }
@@ -217,8 +266,29 @@ static BOOL LeadInstallSwizzle(const char *className, SEL selector, IMP newIMP, 
                                 className, sel_getName(selector)], YES);
         return NO;
     }
-    *outOrigIMP = method_setImplementation(m, newIMP);
+    *outOrigIMP = method_getImplementation(m);
+    IMP prev = method_setImplementation(m, newIMP);
+    if (prev) {
+        *outOrigIMP = prev;
+    }
     return YES;
+}
+
+static void LeadLogABIEncodings(void) {
+    Class infoCls = objc_getClass("MTRequestResponseInfo");
+    Method infoInit = infoCls ? class_getInstanceMethod(infoCls, @selector(initWithNetworkType:timestamp:duration:)) : NULL;
+    const char *infoEnc = infoInit ? method_getTypeEncoding(infoInit) : "NOT_FOUND";
+
+    Class reqCls = objc_getClass("MTRequest");
+    Method setPayloadM = reqCls ? class_getInstanceMethod(reqCls, @selector(setPayload:metadata:shortMetadata:responseParser:)) : NULL;
+    Method completedM = reqCls ? class_getInstanceMethod(reqCls, @selector(completed)) : NULL;
+    const char *setEnc = setPayloadM ? method_getTypeEncoding(setPayloadM) : "NOT_FOUND";
+    const char *compEnc = completedM ? method_getTypeEncoding(completedM) : "NOT_FOUND";
+
+    LeadMacLog(@"LeadMac",
+               [NSString stringWithFormat:@"ABI encodings: responseInfoInit=%s setPayload=%s completed=%s",
+                infoEnc, setEnc, compEnc],
+               YES);
 }
 
 __attribute__((constructor))
@@ -235,6 +305,8 @@ static void LeadMacInit(void) {
                     cfg.ghostEnabled, LeadMacLogFilePath()],
                    YES);
 
+        LeadLogABIEncodings();
+
         BOOL ok1 = LeadInstallSwizzle("MTRequest",
                                       @selector(setPayload:metadata:shortMetadata:responseParser:),
                                       (IMP)LeadSwizzledSetPayload,
@@ -248,7 +320,8 @@ static void LeadMacInit(void) {
                    [NSString stringWithFormat:@"Hooks installed: MTRequest=%d MTRequestMessageService=%d", ok1, ok2],
                    YES);
 
-        if (getenv("LEADMAC_PROBE_ONLY")) {
+        const char *probeEnv = getenv("LEADMAC_PROBE_ONLY");
+        if (probeEnv && probeEnv[0] != '\0' && probeEnv[0] != '0') {
             LeadMacLog(@"LeadMac", @"Probe complete (LEADMAC_PROBE_ONLY=1), exiting before main()", YES);
             _exit((ok1 && ok2) ? 0 : 2);
         }

@@ -1,0 +1,15 @@
+.DS_Store
+build/
+out/
+packages/
+.build/
+.swiftpm/
+*.dylib
+*.app
+*.dmg
+*.xcarchive
+*.dSYM/
+*.o
+*.a
+__pycache__/
+*.pyc

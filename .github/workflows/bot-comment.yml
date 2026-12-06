@@ -1,0 +1,39 @@
+# Posts a comment on an issue or PR as github-actions[bot], so status updates do not
+# come from the owner's account. Run: gh workflow run bot-comment.yml -f issue=3 -f body="..."
+name: Bot comment
+
+on:
+    workflow_dispatch:
+        inputs:
+            issue:
+                description: 'Issue or PR number'
+                required: true
+                type: string
+            body:
+                description: 'Comment text (Markdown)'
+                required: true
+                type: string
+            close:
+                description: 'Close the issue after commenting'
+                default: false
+                type: boolean
+
+permissions:
+    issues: write
+    pull-requests: write
+
+jobs:
+    comment:
+        runs-on: ubuntu-latest
+        steps:
+            - name: Comment
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  REPO: ${{ github.repository }}
+                  ISSUE: ${{ inputs.issue }}
+                  BODY: ${{ inputs.body }}
+                  CLOSE: ${{ inputs.close }}
+              run: |
+                  case "$ISSUE" in ''|*[!0-9]*) echo "::error::issue must be a number"; exit 1 ;; esac
+                  gh issue comment "$ISSUE" -R "$REPO" --body "$BODY"
+                  if [ "$CLOSE" = "true" ]; then gh issue close "$ISSUE" -R "$REPO"; fi

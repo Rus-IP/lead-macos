@@ -3,7 +3,6 @@
 #endif
 
 #import "LeadMacHooks.h"
-#import "LeadMacDisplayLinkFix.h"
 #import "LeadMacGhostLogic.h"
 #import "LeadMacUI.h"
 #import <objc/runtime.h>
@@ -613,10 +612,6 @@ static void LeadLogABIEncodings(void) {
                YES);
 }
 
-static void LeadMacDisplayLinkLogBridge(NSString *message) {
-    LeadMacLog(@"LeadMac", message, LeadProbeOnlyEnabled());
-}
-
 __attribute__((constructor))
 static void LeadMacInit(void) {
     @autoreleasepool {
@@ -652,8 +647,6 @@ static void LeadMacInit(void) {
                    [NSString stringWithFormat:@"Hooks installed: MTRequest=%d MTRequestMessageService=%d MTApiEnvironment=%d",
                     ok1, ok2, ok3],
                    YES);
-
-        LeadMacInstallDisplayLinkFix(LeadMacDisplayLinkLogBridge);
 
         if (LeadProbeOnlyEnabled()) {
             LeadMacLog(@"LeadMac", @"Probe complete (LEADMAC_PROBE_ONLY=1), exiting before main()", YES);

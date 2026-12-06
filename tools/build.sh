@@ -44,7 +44,6 @@ echo "==> Building $OUT_DIR/LeadMac.dylib (arch: $ARCH, min macOS: $MIN_MACOS)"
     -framework Foundation \
     -framework AppKit \
     "$ROOT_DIR/Sources/LeadMacGhostLogic.m" \
-    "$ROOT_DIR/Sources/LeadMacDisplayLinkFix.m" \
     "$ROOT_DIR/Sources/LeadMacHooks.m" \
     "$ROOT_DIR/Sources/LeadMacUI.m" \
     -o "$OUT_DIR/LeadMac.dylib"

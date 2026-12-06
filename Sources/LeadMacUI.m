@@ -376,7 +376,7 @@ static LeadMacUIController *sLeadUIController = nil;
         y -= 48;
     }
 
-    NSTextField *hint = [self makeLabel:@"Совет: для работы перехвата в Telegram 13.4.0 в Debug-меню должен быть выбран Network Engine → MtProtoKit."
+    NSTextField *hint = [self makeLabel:@"Совет: для работы перехвата в Telegram в Debug-меню должен быть выбран Network Engine → MtProtoKit."
                                    font:[NSFont systemFontOfSize:11.0]
                                   color:[NSColor secondaryLabelColor]
                                   frame:NSMakeRect(16, 12, cw - 32, 30)];

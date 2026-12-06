@@ -1,4 +1,9 @@
+#if !__has_feature(objc_arc)
+#error "LeadMac requires ARC (-fobjc-arc)"
+#endif
+
 #import "LeadMacGhostLogic.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 
 NSString *const kLeadSettingsDidChangeNotification = @"LeadSettingsDidChangeNotification";
@@ -353,6 +358,7 @@ void LeadMacEnsureDefaultSettings(NSUserDefaults * _Nullable defaults) {
         [d setBool:YES forKey:kLeadDisableTypingStatusKey];
     }
     [d setBool:YES forKey:kLeadDefaultsInitializedKey];
+    LeadMacInvalidateConfigCache();
 }
 
 NSInteger LeadMacEnabledGhostFeatureCount(NSUserDefaults * _Nullable defaults) {
@@ -379,11 +385,63 @@ BOOL LeadMacEnableGhostMode(NSUserDefaults * _Nullable defaults) {
         pickedDefaults = YES;
     }
     [d setBool:YES forKey:kLeadGhostModeEnabledKey];
+    LeadMacInvalidateConfigCache();
     return pickedDefaults;
 }
 
-LeadMacConfig LeadMacLoadConfig(NSUserDefaults * _Nullable defaults) {
-    NSUserDefaults *d = defaults ?: [NSUserDefaults standardUserDefaults];
+static const uint32_t kLeadConfigCacheValidBit = (1u << 31);
+// Upper 32 bits: monotonic invalidation generation; lower 32 bits: packed config mask + valid bit.
+static _Atomic uint64_t sLeadConfigCache = 0ULL;
+
+static int LeadReadGhostEnvOverride(void) {
+    const char *envOverride = getenv("LEADMAC_GHOST");
+    if (envOverride && envOverride[0] == '0') return 0;
+    if (envOverride && envOverride[0] == '1') return 1;
+    return -1;
+}
+
+static int LeadStartupGhostEnvOverride(void) {
+    static int overrideVal = -1;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        overrideVal = LeadReadGhostEnvOverride();
+    });
+    return overrideVal;
+}
+
+static void LeadEnsureConfigCacheObservers(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        (void)LeadStartupGhostEnvOverride();
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserverForName:NSUserDefaultsDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            LeadMacInvalidateConfigCache();
+        }];
+        [nc addObserverForName:kLeadSettingsDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(__unused NSNotification *note) {
+            LeadMacInvalidateConfigCache();
+        }];
+    });
+}
+
+void LeadMacInvalidateConfigCache(void) {
+    uint64_t cur = atomic_load_explicit(&sLeadConfigCache, memory_order_relaxed);
+    while (1) {
+        uint64_t next = ((cur >> 32) + 1ULL) << 32;
+        if (atomic_compare_exchange_weak_explicit(&sLeadConfigCache, &cur, next,
+                                                  memory_order_release,
+                                                  memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+static LeadMacConfig LeadReadConfigFromDefaults(NSUserDefaults *d, int ghostEnvOverride) {
     LeadMacConfig cfg;
     cfg.ghostEnabled                  = LeadBoolDefault(d, kLeadGhostModeEnabledKey, NO);
     cfg.hideOnline                    = LeadBoolDefault(d, kLeadDisableOnlineStatusKey, NO);
@@ -413,12 +471,91 @@ LeadMacConfig LeadMacLoadConfig(NSUserDefaults * _Nullable defaults) {
     cfg.forwardDropAuthor             = LeadBoolDefault(d, kLeadForwardDropAuthorKey, NO);
     cfg.disableScreenshotNotification = LeadBoolDefault(d, kLeadDisableScreenshotNotificationKey, NO);
 
-    const char *envOverride = getenv("LEADMAC_GHOST");
-    if (envOverride && envOverride[0] == '0') {
+    if (ghostEnvOverride == 0) {
         cfg.ghostEnabled = NO;
-    } else if (envOverride && envOverride[0] == '1') {
+    } else if (ghostEnvOverride == 1) {
         cfg.ghostEnabled = YES;
     }
+    return cfg;
+}
+
+static uint32_t LeadPackConfigMask(LeadMacConfig cfg) {
+    uint32_t mask = kLeadConfigCacheValidBit;
+    if (cfg.ghostEnabled)                  mask |= (1u << 0);
+    if (cfg.hideOnline)                    mask |= (1u << 1);
+    if (cfg.hideReadMessages)              mask |= (1u << 2);
+    if (cfg.hideReadStories)               mask |= (1u << 3);
+    if (cfg.readOnReply)                   mask |= (1u << 4);
+    if (cfg.keepVoiceUnread)               mask |= (1u << 5);
+    if (cfg.hideTyping)                    mask |= (1u << 6);
+    if (cfg.hideRecordingVoice)            mask |= (1u << 7);
+    if (cfg.hideUploadingVoice)            mask |= (1u << 8);
+    if (cfg.hideRecordingVideo)            mask |= (1u << 9);
+    if (cfg.hideUploadingVideo)            mask |= (1u << 10);
+    if (cfg.hideRecordingRoundVideo)       mask |= (1u << 11);
+    if (cfg.hideUploadingRoundVideo)       mask |= (1u << 12);
+    if (cfg.hideUploadingPhoto)            mask |= (1u << 13);
+    if (cfg.hideUploadingFile)             mask |= (1u << 14);
+    if (cfg.hideChoosingLocation)          mask |= (1u << 15);
+    if (cfg.hideChoosingContact)           mask |= (1u << 16);
+    if (cfg.hideChoosingSticker)           mask |= (1u << 17);
+    if (cfg.hideEmojiInteraction)          mask |= (1u << 18);
+    if (cfg.hideEmojiAcknowledgement)      mask |= (1u << 19);
+    if (cfg.hidePlayingGame)               mask |= (1u << 20);
+    if (cfg.hideSpeakingInGroupCall)       mask |= (1u << 21);
+    if (cfg.disableAllAds)                 mask |= (1u << 22);
+    if (cfg.forwardDropAuthor)             mask |= (1u << 23);
+    if (cfg.disableScreenshotNotification) mask |= (1u << 24);
+    return mask;
+}
+
+static LeadMacConfig LeadUnpackConfigMask(uint32_t mask) {
+    LeadMacConfig cfg;
+    cfg.ghostEnabled                  = (mask & (1u << 0)) != 0;
+    cfg.hideOnline                    = (mask & (1u << 1)) != 0;
+    cfg.hideReadMessages              = (mask & (1u << 2)) != 0;
+    cfg.hideReadStories               = (mask & (1u << 3)) != 0;
+    cfg.readOnReply                   = (mask & (1u << 4)) != 0;
+    cfg.keepVoiceUnread               = (mask & (1u << 5)) != 0;
+    cfg.hideTyping                    = (mask & (1u << 6)) != 0;
+    cfg.hideRecordingVoice            = (mask & (1u << 7)) != 0;
+    cfg.hideUploadingVoice            = (mask & (1u << 8)) != 0;
+    cfg.hideRecordingVideo            = (mask & (1u << 9)) != 0;
+    cfg.hideUploadingVideo            = (mask & (1u << 10)) != 0;
+    cfg.hideRecordingRoundVideo       = (mask & (1u << 11)) != 0;
+    cfg.hideUploadingRoundVideo       = (mask & (1u << 12)) != 0;
+    cfg.hideUploadingPhoto            = (mask & (1u << 13)) != 0;
+    cfg.hideUploadingFile             = (mask & (1u << 14)) != 0;
+    cfg.hideChoosingLocation          = (mask & (1u << 15)) != 0;
+    cfg.hideChoosingContact           = (mask & (1u << 16)) != 0;
+    cfg.hideChoosingSticker           = (mask & (1u << 17)) != 0;
+    cfg.hideEmojiInteraction          = (mask & (1u << 18)) != 0;
+    cfg.hideEmojiAcknowledgement      = (mask & (1u << 19)) != 0;
+    cfg.hidePlayingGame               = (mask & (1u << 20)) != 0;
+    cfg.hideSpeakingInGroupCall       = (mask & (1u << 21)) != 0;
+    cfg.disableAllAds                 = (mask & (1u << 22)) != 0;
+    cfg.forwardDropAuthor             = (mask & (1u << 23)) != 0;
+    cfg.disableScreenshotNotification = (mask & (1u << 24)) != 0;
+    return cfg;
+}
+
+LeadMacConfig LeadMacLoadConfig(NSUserDefaults * _Nullable defaults) {
+    if (defaults != nil) {
+        return LeadReadConfigFromDefaults(defaults, LeadReadGhostEnvOverride());
+    }
+    LeadEnsureConfigCacheObservers();
+    uint64_t snapshot = atomic_load_explicit(&sLeadConfigCache, memory_order_acquire);
+    if ((snapshot & (uint64_t)kLeadConfigCacheValidBit) != 0ULL) {
+        return LeadUnpackConfigMask((uint32_t)snapshot);
+    }
+    LeadMacConfig cfg = LeadReadConfigFromDefaults([NSUserDefaults standardUserDefaults],
+                                                   LeadStartupGhostEnvOverride());
+    uint32_t mask = LeadPackConfigMask(cfg);
+    uint64_t expected = snapshot;
+    uint64_t desired = (snapshot & 0xFFFFFFFF00000000ULL) | (uint64_t)mask;
+    (void)atomic_compare_exchange_strong_explicit(&sLeadConfigCache, &expected, desired,
+                                                  memory_order_release,
+                                                  memory_order_relaxed);
     return cfg;
 }
 
@@ -459,7 +596,27 @@ BOOL LeadMacIsSendMethod(int32_t functionID) {
 }
 
 BOOL LeadMacIsHandledMethod(int32_t functionID) {
-    return LeadMacKnownMethodName(functionID) != nil;
+    switch (functionID) {
+        case kLeadTLAccountUpdateStatus:
+        case kLeadTLMessagesSetTyping:
+        case kLeadTLMessagesSetEncryptedTyping:
+        case kLeadTLMessagesReadHistory:
+        case kLeadTLChannelsReadHistory:
+        case kLeadTLMessagesReadDiscussion:
+        case kLeadTLMessagesReadEncryptedHistory:
+        case kLeadTLMessagesReadMessageContents:
+        case kLeadTLChannelsReadMessageContents:
+        case kLeadTLStoriesReadStories:
+        case kLeadTLStoriesIncrementViews:
+        case kLeadTLGetSponsoredMessages:
+        case kLeadTLGetSponsoredMessagesLegacy:
+        case kLeadTLGetSponsoredPeers:
+        case kLeadTLSendScreenshotNotification:
+        case kLeadTLMessagesForwardMessages:
+            return YES;
+        default:
+            return NO;
+    }
 }
 
 NSString * _Nullable LeadMacExtractReadPeerKey(NSData * _Nullable payload) {
@@ -785,6 +942,7 @@ NSInteger LeadMacImportSettingsJSON(NSString * _Nullable rawJSON, NSUserDefaults
 
     if (applied > 0) {
         [d setBool:YES forKey:kLeadDefaultsInitializedKey];
+        LeadMacInvalidateConfigCache();
     }
     return applied;
 }

@@ -148,7 +148,11 @@ typedef NS_ENUM(NSInteger, LeadMacAction) {
 void LeadMacEnsureDefaultSettings(NSUserDefaults * _Nullable defaults);
 
 /// Reads all Lead switches from NSUserDefaults (with optional LEADMAC_GHOST=0/1 override).
+/// Uses a lock-free atomic cache when defaults is nil; reads directly when a custom defaults is passed.
 LeadMacConfig LeadMacLoadConfig(NSUserDefaults * _Nullable defaults);
+
+/// Invalidates the lock-free config cache used by LeadMacLoadConfig(nil).
+void LeadMacInvalidateConfigCache(void);
 
 /// Returns all 16 activity NSUserDefaults keys (in UI display order).
 NSArray<NSString *> *LeadMacActivityKeys(void);

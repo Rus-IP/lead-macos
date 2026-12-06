@@ -1,3 +1,7 @@
+#if !__has_feature(objc_arc)
+#error "LeadMac requires ARC (-fobjc-arc)"
+#endif
+
 #import "LeadMacUI.h"
 #import "LeadMacGhostLogic.h"
 #import "LeadMacHooks.h"
@@ -190,7 +194,7 @@ static LeadMacUIController *sLeadUIController = nil;
     LeadMacLog(@"LeadMac", @"Menu bar item 'Lead' installed", NO);
 }
 
-- (void)menuNeedsUpdate:(__unused NSMenu *)menu {
+- (void)menuWillOpen:(__unused NSMenu *)menu {
     [self syncMenuState];
 }
 
@@ -219,6 +223,7 @@ static LeadMacUIController *sLeadUIController = nil;
     } else {
         LeadMacEnableGhostMode(d);
     }
+    LeadMacInvalidateConfigCache();
     [[NSNotificationCenter defaultCenter] postNotificationName:kLeadSettingsDidChangeNotification object:nil];
 }
 
@@ -227,6 +232,7 @@ static LeadMacUIController *sLeadUIController = nil;
     if (!key.length) return;
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setBool:![d boolForKey:key] forKey:key];
+    LeadMacInvalidateConfigCache();
     [[NSNotificationCenter defaultCenter] postNotificationName:kLeadSettingsDidChangeNotification object:key];
 }
 
@@ -259,6 +265,7 @@ static LeadMacUIController *sLeadUIController = nil;
         [self setStatusMessage:@"В буфере нет корректного JSON настроек Lead"];
         return;
     }
+    LeadMacInvalidateConfigCache();
     [[NSNotificationCenter defaultCenter] postNotificationName:kLeadSettingsDidChangeNotification object:nil];
     [self setStatusMessage:[NSString stringWithFormat:@"Импортировано настроек: %ld", (long)count]];
 }
@@ -278,7 +285,11 @@ static LeadMacUIController *sLeadUIController = nil;
     [self refreshControls];
     [self.settingsPanel center];
     [self.settingsPanel makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
 }
 
 - (NSTextField *)makeLabel:(NSString *)text font:(NSFont *)font color:(NSColor *)color frame:(NSRect)frame {
@@ -290,6 +301,7 @@ static LeadMacUIController *sLeadUIController = nil;
     label.drawsBackground = NO;
     label.editable = NO;
     label.selectable = NO;
+    label.usesSingleLineMode = NO;
     label.lineBreakMode = NSLineBreakByWordWrapping;
     return label;
 }
@@ -377,16 +389,16 @@ static LeadMacUIController *sLeadUIController = nil;
     NSView *aView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, cw, ch)];
     activityTab.view = aView;
 
-    NSTextField *countLbl = [self makeLabel:@"Включено: 0 из 16"
+    NSTextField *countLbl = [self makeLabel:@"Скрыто активностей: 0 из 16"
                                        font:[NSFont boldSystemFontOfSize:12.5]
                                       color:[NSColor labelColor]
-                                      frame:NSMakeRect(16, ch - 34, 240, 20)];
+                                      frame:NSMakeRect(16, ch - 34, 280, 20)];
     [aView addSubview:countLbl];
     self.activityCountLabel = countLbl;
 
-    NSButton *bulkBtn = [[NSButton alloc] initWithFrame:NSMakeRect(cw - 166, ch - 39, 150, 28)];
+    NSButton *bulkBtn = [[NSButton alloc] initWithFrame:NSMakeRect(cw - 176, ch - 39, 160, 28)];
     bulkBtn.bezelStyle = NSBezelStyleRounded;
-    bulkBtn.title = @"Включить все";
+    bulkBtn.title = @"Скрыть все";
     bulkBtn.target = self;
     bulkBtn.action = @selector(toggleAllActivitiesAction:);
     [aView addSubview:bulkBtn];
@@ -412,10 +424,12 @@ static LeadMacUIController *sLeadUIController = nil;
         self.checkboxByKey[key] = cb;
     }
 
-    NSTextField *aHint = [self makeLabel:@"Работает при включённом Ghost Mode. Отдельные статусы «печатает/записывает/отправляет»."
+    NSTextField *aHint = [self makeLabel:@"Галочка = скрывать статус от собеседника (работает при включённом Ghost Mode)."
                                     font:[NSFont systemFontOfSize:11.0]
                                    color:[NSColor secondaryLabelColor]
-                                   frame:NSMakeRect(16, 12, cw - 32, 26)];
+                                   frame:NSMakeRect(16, 10, cw - 32, 36)];
+    aHint.usesSingleLineMode = NO;
+    aHint.lineBreakMode = NSLineBreakByWordWrapping;
     [aView addSubview:aHint];
     [tabs addTabViewItem:activityTab];
 
@@ -521,6 +535,7 @@ static LeadMacUIController *sLeadUIController = nil;
     } else {
         [d setBool:NO forKey:kLeadGhostModeEnabledKey];
     }
+    LeadMacInvalidateConfigCache();
     [[NSNotificationCenter defaultCenter] postNotificationName:kLeadSettingsDidChangeNotification object:nil];
 }
 
@@ -529,6 +544,7 @@ static LeadMacUIController *sLeadUIController = nil;
     if (!key.length) return;
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     [d setBool:(sender.state == NSControlStateValueOn) forKey:key];
+    LeadMacInvalidateConfigCache();
     [[NSNotificationCenter defaultCenter] postNotificationName:kLeadSettingsDidChangeNotification object:key];
 }
 
@@ -545,6 +561,7 @@ static LeadMacUIController *sLeadUIController = nil;
     for (NSString *key in LeadMacActivityKeys()) {
         [d setBool:target forKey:key];
     }
+    LeadMacInvalidateConfigCache();
     [[NSNotificationCenter defaultCenter] postNotificationName:kLeadSettingsDidChangeNotification object:nil];
 }
 
@@ -558,6 +575,7 @@ static LeadMacUIController *sLeadUIController = nil;
         }
     }
     [d setBool:on forKey:kLeadFakeDeviceEnabledKey];
+    LeadMacInvalidateConfigCache();
     [[NSNotificationCenter defaultCenter] postNotificationName:kLeadSettingsDidChangeNotification object:kLeadFakeDeviceEnabledKey];
 }
 
@@ -574,6 +592,7 @@ static LeadMacUIController *sLeadUIController = nil;
         [d setBool:NO forKey:kLeadFakeDeviceEnabledKey];
         [self setStatusMessage:@"Имя устройства сброшено"];
     }
+    LeadMacInvalidateConfigCache();
     [[NSNotificationCenter defaultCenter] postNotificationName:kLeadSettingsDidChangeNotification object:kLeadFakeDeviceNameKey];
 }
 
@@ -594,11 +613,11 @@ static LeadMacUIController *sLeadUIController = nil;
     for (NSString *key in LeadMacActivityKeys()) {
         if ([d boolForKey:key]) activeActivities++;
     }
-    self.activityCountLabel.stringValue = [NSString stringWithFormat:@"Включено: %ld из %lu",
+    self.activityCountLabel.stringValue = [NSString stringWithFormat:@"Скрыто активностей: %ld из %lu",
                                            (long)activeActivities, (unsigned long)kActivityToggleCount];
     self.activityBulkButton.title = (activeActivities == (NSInteger)kActivityToggleCount)
-        ? @"Выключить все"
-        : @"Включить все";
+        ? @"Не скрывать все"
+        : @"Скрыть все";
 
     self.fakeDeviceCheckbox.state = [d boolForKey:kLeadFakeDeviceEnabledKey] ? NSControlStateValueOn : NSControlStateValueOff;
 

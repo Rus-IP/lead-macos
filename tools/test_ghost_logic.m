@@ -277,7 +277,107 @@ int main(void) {
             assert(trunc.length == 4);
         }
 
-        printf("test_ghost_logic: ALL 8 SUITES PASSED\n");
+        // 9. LeadMacIsHandledMethod excludes pure send methods; lock-free LeadMacLoadConfig(nil) cache & invalidation
+        {
+            assert(LeadMacIsHandledMethod(kLeadTLMessagesSendMessage) == NO);
+            assert(LeadMacIsHandledMethod(kLeadTLMessagesSendMedia) == NO);
+            assert(LeadMacIsHandledMethod(kLeadTLMessagesSendMultiMedia) == NO);
+            assert(LeadMacIsHandledMethod(kLeadTLMessagesSendInlineBotResult) == NO);
+            // forwardMessages IS handled (for forwardDropAuthor) and IS a send method
+            assert(LeadMacIsHandledMethod(kLeadTLMessagesForwardMessages) == YES);
+            assert(LeadMacIsSendMethod(kLeadTLMessagesSendMessage) == YES);
+            assert(LeadMacIsSendMethod(kLeadTLMessagesSendMedia) == YES);
+            assert(LeadMacIsSendMethod(kLeadTLMessagesSendMultiMedia) == YES);
+            assert(LeadMacIsSendMethod(kLeadTLMessagesSendInlineBotResult) == YES);
+            assert(LeadMacIsSendMethod(kLeadTLMessagesForwardMessages) == YES);
+            assert(LeadMacIsHandledMethod(kLeadTLAccountUpdateStatus) == YES);
+            assert(LeadMacIsHandledMethod(kLeadTLMessagesSetTyping) == YES);
+            assert(LeadMacIsHandledMethod(kLeadTLMessagesReadHistory) == YES);
+            assert(LeadMacIsHandledMethod(kLeadTLGetSponsoredMessages) == YES);
+            assert(LeadMacIsHandledMethod(0x12345678) == NO);
+
+            // Test LeadMacLoadConfig(nil) atomic cache + LeadMacInvalidateConfigCache() + notification invalidation
+            NSUserDefaults *std = [NSUserDefaults standardUserDefaults];
+            NSArray<NSString *> *testKeys = @[
+                kLeadGhostModeEnabledKey,
+                kLeadDisableOnlineStatusKey,
+                kLeadDisableSpeakingInGroupCallStatusKey,
+                kLeadDisableAllAdsKey,
+                kLeadDisableScreenshotNotificationKey
+            ];
+            NSMutableDictionary<NSString *, id> *saved = [NSMutableDictionary dictionary];
+            for (NSString *k in testKeys) {
+                id existing = [std objectForKey:k];
+                if (existing) saved[k] = existing;
+            }
+
+            [std setBool:YES forKey:kLeadGhostModeEnabledKey];
+            [std setBool:YES forKey:kLeadDisableOnlineStatusKey];
+            [std setBool:YES forKey:kLeadDisableSpeakingInGroupCallStatusKey];
+            [std setBool:NO  forKey:kLeadDisableAllAdsKey];
+            [std setBool:YES forKey:kLeadDisableScreenshotNotificationKey];
+            LeadMacInvalidateConfigCache();
+
+            LeadMacConfig c1 = LeadMacLoadConfig(nil);
+            assert(c1.ghostEnabled == YES);
+            assert(c1.hideOnline == YES);
+            assert(c1.hideSpeakingInGroupCall == YES);
+            assert(c1.disableAllAds == NO);
+            assert(c1.disableScreenshotNotification == YES);
+
+            // Second read hits lock-free cache and returns identical values
+            LeadMacConfig c1Cached = LeadMacLoadConfig(nil);
+            assert(c1Cached.ghostEnabled == YES && c1Cached.hideOnline == YES &&
+                   c1Cached.hideSpeakingInGroupCall == YES && c1Cached.disableAllAds == NO &&
+                   c1Cached.disableScreenshotNotification == YES);
+
+            // Mutate defaults and invalidate explicitly
+            [std setBool:NO  forKey:kLeadGhostModeEnabledKey];
+            [std setBool:NO  forKey:kLeadDisableOnlineStatusKey];
+            [std setBool:NO  forKey:kLeadDisableSpeakingInGroupCallStatusKey];
+            [std setBool:YES forKey:kLeadDisableAllAdsKey];
+            [std setBool:NO  forKey:kLeadDisableScreenshotNotificationKey];
+            LeadMacInvalidateConfigCache();
+
+            LeadMacConfig c2 = LeadMacLoadConfig(nil);
+            assert(c2.ghostEnabled == NO);
+            assert(c2.hideOnline == NO);
+            assert(c2.hideSpeakingInGroupCall == NO);
+            assert(c2.disableAllAds == YES);
+            assert(c2.disableScreenshotNotification == NO);
+
+            // Mutate and invalidate via kLeadSettingsDidChangeNotification
+            [std setBool:YES forKey:kLeadGhostModeEnabledKey];
+            [std setBool:NO  forKey:kLeadDisableAllAdsKey];
+            [[NSNotificationCenter defaultCenter] postNotificationName:kLeadSettingsDidChangeNotification object:nil];
+
+            LeadMacConfig c3 = LeadMacLoadConfig(nil);
+            assert(c3.ghostEnabled == YES);
+            assert(c3.disableAllAds == NO);
+
+            // Non-nil defaults bypasses the nil cache
+            NSString *isoSuite = @"ru.leadmac.test.cache.isolated";
+            NSUserDefaults *iso = [[NSUserDefaults alloc] initWithSuiteName:isoSuite];
+            [iso removePersistentDomainForName:isoSuite];
+            [iso setBool:NO  forKey:kLeadGhostModeEnabledKey];
+            [iso setBool:YES forKey:kLeadDisableAllAdsKey];
+            LeadMacConfig cIso = LeadMacLoadConfig(iso);
+            assert(cIso.ghostEnabled == NO && cIso.disableAllAds == YES);
+            [iso removePersistentDomainForName:isoSuite];
+
+            // Restore standardUserDefaults keys
+            for (NSString *k in testKeys) {
+                id orig = saved[k];
+                if (orig) {
+                    [std setObject:orig forKey:k];
+                } else {
+                    [std removeObjectForKey:k];
+                }
+            }
+            LeadMacInvalidateConfigCache();
+        }
+
+        printf("test_ghost_logic: ALL 9 SUITES PASSED\n");
     }
     return 0;
 }

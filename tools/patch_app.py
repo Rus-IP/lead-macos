@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 LC_SEGMENT_64 = 0x19
-LC_LOAD_DYLIB = 0xC
+LC_LOAD_DYLIB = 0x0000000C
 LC_LOAD_WEAK_DYLIB = 0x80000018
 LC_REEXPORT_DYLIB = 0x8000001F
 MH_MAGIC_64 = 0xFEEDFACF
@@ -64,9 +64,13 @@ def dylib_name(data: bytearray, offset: int, cmdsize: int) -> str:
     return raw.split(b"\0", 1)[0].decode("utf-8")
 
 
-def slice_linked_dylibs(data: bytearray, base: int):
+def slice_linked_dylib_entries(data: bytearray, base: int):
     _, _, commands = load_commands(data, base)
-    return [dylib_name(data, off, size) for cmd, off, size in commands if cmd in DYLIB_COMMANDS]
+    return [
+        (cmd, off, dylib_name(data, off, size))
+        for cmd, off, size in commands
+        if cmd in DYLIB_COMMANDS
+    ]
 
 
 def free_header_space(data: bytearray, base: int, sizeofcmds: int, commands) -> int:
@@ -85,37 +89,75 @@ def free_header_space(data: bytearray, base: int, sizeofcmds: int, commands) -> 
     return first - (32 + sizeofcmds)
 
 
-def add_weak_dylib_to_slice(data: bytearray, base: int, load_path: str):
+def add_dylib_to_slice(data: bytearray, base: int, load_path: str, weak: bool = False):
+    cmd = LC_LOAD_WEAK_DYLIB if weak else LC_LOAD_DYLIB
     name = load_path.encode("utf-8") + b"\0"
     size = (24 + len(name) + 7) & ~7
-    command = struct.pack("<IIIIII", LC_LOAD_WEAK_DYLIB, size, 24, 2, 0, 0) + name
+    command = struct.pack("<IIIIII", cmd, size, 24, 2, 0, 0) + name
     command += b"\0" * (size - len(command))
     ncmds, sizeofcmds, commands = load_commands(data, base)
     avail = free_header_space(data, base, sizeofcmds, commands)
     if avail < size:
         raise PatchError(f"not enough Mach-O header padding ({avail} < {size})")
     end = base + 32 + sizeofcmds
+    padding = data[end : end + size]
+    if len(padding) != size or any(b != 0 for b in padding):
+        raise PatchError(
+            f"Mach-O header padding at 0x{end:x}..0x{end + size:x} is not zero-filled"
+        )
     data[end : end + size] = command
     struct.pack_into("<II", data, base + 16, ncmds + 1, sizeofcmds + size)
 
 
-def patch_binary(binary_path: str, load_path: str) -> str:
+def patch_binary(binary_path: str, load_path: str, weak: bool = False) -> str:
+    desired_cmd = LC_LOAD_WEAK_DYLIB if weak else LC_LOAD_DYLIB
+    cmd_label = "LC_LOAD_WEAK_DYLIB" if weak else "LC_LOAD_DYLIB"
     with open(binary_path, "rb") as f:
         data = bytearray(f.read())
     patched_slices = 0
+    updated_slices = 0
     for base, _ in slices(data):
-        existing = slice_linked_dylibs(data, base)
-        if load_path in existing:
+        existing = slice_linked_dylib_entries(data, base)
+        match = next(((cmd, off) for cmd, off, name in existing if name == load_path), None)
+        if match is not None:
+            existing_cmd, off = match
+            if existing_cmd != desired_cmd and existing_cmd in (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB):
+                struct.pack_into("<I", data, off, desired_cmd)
+                updated_slices += 1
             continue
-        add_weak_dylib_to_slice(data, base, load_path)
+        add_dylib_to_slice(data, base, load_path, weak=weak)
         patched_slices += 1
-    if patched_slices == 0:
-        return f"{load_path} already linked"
+    if patched_slices == 0 and updated_slices == 0:
+        return f"{load_path} already linked ({cmd_label})"
     mode = os.stat(binary_path).st_mode
     with open(binary_path, "wb") as f:
         f.write(data)
     os.chmod(binary_path, mode)
-    return f"linked {load_path} ({patched_slices} slice(s))"
+    parts = []
+    if patched_slices:
+        parts.append(f"linked {load_path} via {cmd_label} ({patched_slices} slice(s))")
+    if updated_slices:
+        parts.append(f"switched {load_path} to {cmd_label} ({updated_slices} slice(s))")
+    return "; ".join(parts)
+
+
+def disable_sparkle_updates(info_path: str) -> bool:
+    with open(info_path, "rb") as f:
+        raw = f.read()
+    fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist00") else plistlib.FMT_XML
+    info = plistlib.loads(raw)
+    changed = False
+    # Keep SUFeedURL intact (Telegram/Sparkle may force-unwrap it); only disable automatic checks/updates.
+    if info.get("SUEnableAutomaticChecks") is not False:
+        info["SUEnableAutomaticChecks"] = False
+        changed = True
+    if info.get("SUAutomaticallyUpdate") is not False:
+        info["SUAutomaticallyUpdate"] = False
+        changed = True
+    if changed:
+        with open(info_path, "wb") as f:
+            plistlib.dump(info, f, fmt=fmt)
+    return changed
 
 
 def run(cmd):
@@ -160,7 +202,16 @@ def main():
     parser.add_argument("--app", default="build/Telegram-Lead.app", help="Path to working copy of Telegram.app")
     parser.add_argument("--dylib", default="build/LeadMac.dylib", help="Path to built LeadMac.dylib")
     parser.add_argument("--load-path", default="@rpath/LeadMac.dylib", help="Mach-O load path for the dylib")
-    parser.add_argument("--no-sign", action="store_true", help="Skip ad-hoc codesigning")
+    parser.add_argument(
+        "--weak",
+        action="store_true",
+        help="Use LC_LOAD_WEAK_DYLIB instead of LC_LOAD_DYLIB (fallback only; allows app to launch without dylib)",
+    )
+    parser.add_argument(
+        "--no-sign",
+        action="store_true",
+        help="Skip ad-hoc codesigning (debug only; leaves code signature invalid)",
+    )
     args = parser.parse_args()
 
     app_path = os.path.realpath(args.app)
@@ -188,12 +239,22 @@ def main():
     run(["/Library/Developer/CommandLineTools/usr/bin/install_name_tool", "-id", args.load_path, dylib_dst])
 
     try:
-        note = patch_binary(exec_path, args.load_path)
+        note = patch_binary(exec_path, args.load_path, weak=args.weak)
     except PatchError as exc:
         sys.exit(f"patch error: {exc}")
     print(f"Mach-O: {note}")
 
-    if not args.no_sign:
+    if disable_sparkle_updates(info_path):
+        print("Sparkle: auto-updates disabled in Contents/Info.plist")
+    else:
+        print("Sparkle: auto-updates already disabled in Contents/Info.plist")
+
+    if args.no_sign:
+        print(
+            "WARNING: --no-sign specified; the patched app bundle now has an INVALID code signature "
+            "and macOS will refuse to launch it until re-signed."
+        )
+    else:
         resign_copy(app_path, dylib_dst)
         print("Codesign: ad-hoc + disable-library-validation OK")
 

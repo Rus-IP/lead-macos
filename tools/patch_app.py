@@ -147,13 +147,24 @@ def disable_sparkle_updates(info_path: str) -> bool:
     fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist00") else plistlib.FMT_XML
     info = plistlib.loads(raw)
     changed = False
-    # Keep SUFeedURL intact (Telegram/Sparkle may force-unwrap it); only disable automatic checks/updates.
-    if info.get("SUEnableAutomaticChecks") is not False:
-        info["SUEnableAutomaticChecks"] = False
-        changed = True
-    if info.get("SUAutomaticallyUpdate") is not False:
-        info["SUAutomaticallyUpdate"] = False
-        changed = True
+    # TelegramSwift force-unwraps SUFeedURL (`Bundle.main.infoDictionary!["SUFeedURL"] as! String`),
+    # runs its own 20-minute timer (`resetUpdater()`), and ignores SUEnableAutomaticChecks/SUAutomaticallyUpdate.
+    # Pointing SUFeedURL to a non-regular local file (`file:///dev/null`) short-circuits ExternalUpdateDriver
+    # before any HTTP request, temp file write, or SPUUpdater/Autoupdate XPC spawn, while keeping SUFeedURL a
+    # valid non-nil URL. Setting TelegramDisableUpdateChannel = True disables the MTProto update-channel fallback
+    # (`InternalUpdateDriver` / `trySwitchUpdaterBetweenSources()`).
+    desired = {
+        "SUEnableAutomaticChecks": False,
+        "SUAutomaticallyUpdate": False,
+        "SUScheduledCheckInterval": 0,
+        "TelegramDisableUpdateChannel": True,
+        "SUFeedURL": "file:///dev/null",
+    }
+    for key, value in desired.items():
+        cur = info.get(key)
+        if cur != value or type(cur) is not type(value):
+            info[key] = value
+            changed = True
     if changed:
         with open(info_path, "wb") as f:
             plistlib.dump(info, f, fmt=fmt)

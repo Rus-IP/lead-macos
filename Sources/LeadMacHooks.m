@@ -63,9 +63,17 @@
 @implementation LeadPendingReadBucket
 @end
 
+@interface LeadWeakBox : NSObject
+@property (nonatomic, weak) id value;
+@end
+
+@implementation LeadWeakBox
+@end
+
 static NSString *const kLeadReadOnReplyMarker = @"LeadReadOnReply";
 static const void *kLeadDecisionKey = &kLeadDecisionKey;
 static const void *kLeadFunctionIDKey = &kLeadFunctionIDKey;
+static const void *kLeadSparkleUserDriverKey = &kLeadSparkleUserDriverKey;
 
 static const off_t kLeadMaxLogFileSize = 2 * 1024 * 1024; // 2 MiB
 static const CFAbsoluteTime kLeadPendingReadTTL = 86400.0; // 24 hours
@@ -381,6 +389,70 @@ static void (*sOrigSetPayloadIMP)(id, SEL, NSData *, id, id, id (^)(NSData *));
 static void (*sOrigAddRequestIMP)(id, SEL, id);
 typedef id (*LeadInitDeviceModelIMP)(__attribute__((ns_consumed)) id, SEL, NSString *) __attribute__((ns_returns_retained));
 static LeadInitDeviceModelIMP sOrigInitDeviceModelIMP;
+typedef id (*LeadSparkleInitIMP)(__attribute__((ns_consumed)) id, SEL, NSBundle *, NSBundle *, id, id) __attribute__((ns_returns_retained));
+static LeadSparkleInitIMP sOrigSparkleInitIMP;
+
+__attribute__((ns_returns_retained))
+static id LeadSwizzledSparkleInit(__attribute__((ns_consumed)) id self,
+                                  SEL _cmd,
+                                  NSBundle *hostBundle,
+                                  NSBundle *applicationBundle,
+                                  id userDriver,
+                                  id delegate) {
+    id updater = sOrigSparkleInitIMP(self, _cmd, hostBundle, applicationBundle, userDriver, delegate);
+    if (updater && userDriver) {
+        LeadWeakBox *box = [[LeadWeakBox alloc] init];
+        box.value = userDriver;
+        objc_setAssociatedObject(updater, kLeadSparkleUserDriverKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return updater;
+}
+
+static BOOL LeadSwizzledSparkleStartUpdater(__unused id self,
+                                            __unused SEL _cmd,
+                                            __unused NSError *__autoreleasing *outError) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        LeadMacLog(@"LeadMac", @"Sparkle SPUUpdater neutralized (updates disabled in patched build)", NO);
+    });
+    return YES;
+}
+
+static void LeadSwizzledSparkleCheckForUpdates(id self, __unused SEL _cmd) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        LeadMacLog(@"LeadMac", @"Blocked Sparkle update check", NO);
+    });
+    LeadWeakBox *box = objc_getAssociatedObject(self, kLeadSparkleUserDriverKey);
+    id userDriver = box.value;
+    SEL notFoundSel = @selector(showUpdateNotFoundWithError:acknowledgement:);
+    if (userDriver && [userDriver respondsToSelector:notFoundSel]) {
+        NSError *noUpdateErr = [NSError errorWithDomain:@"SUSparkleErrorDomain"
+                                                   code:1001
+                                               userInfo:@{
+                                                   NSLocalizedDescriptionKey: @"Updates are disabled in Telegram-Lead."
+                                               }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            void (*sendMsg)(id, SEL, NSError *, void (^)(void)) =
+                (void (*)(id, SEL, NSError *, void (^)(void)))objc_msgSend;
+            sendMsg(userDriver, notFoundSel, noUpdateErr, ^{});
+        });
+    }
+}
+
+static void LeadSwizzledSparkleNoOpVoid(__unused id self, __unused SEL _cmd) {
+}
+
+static void LeadSwizzledSparkleNoOpBool(__unused id self, __unused SEL _cmd, __unused BOOL flag) {
+}
+
+static BOOL LeadSwizzledSparkleReturnNO(__unused id self, __unused SEL _cmd) {
+    return NO;
+}
+
+static id LeadSwizzledSparkleReturnNil(__unused id self, __unused SEL _cmd) {
+    return nil;
+}
 
 __attribute__((ns_returns_retained))
 static id LeadSwizzledInitDeviceModel(__attribute__((ns_consumed)) id self, SEL _cmd, NSString *deviceModelName) {
@@ -583,12 +655,54 @@ static BOOL LeadInstallSwizzle(const char *className, SEL selector, IMP newIMP, 
                                 className, sel_getName(selector)], YES);
         return NO;
     }
-    *outOrigIMP = method_getImplementation(m);
+    if (outOrigIMP) {
+        *outOrigIMP = method_getImplementation(m);
+    }
     IMP prev = method_setImplementation(m, newIMP);
-    if (prev) {
+    if (outOrigIMP && prev) {
         *outOrigIMP = prev;
     }
     return YES;
+}
+
+static BOOL LeadInstallOptionalSwizzle(Class cls, SEL selector, IMP newIMP, IMP *outOrigIMP) {
+    if (!cls) return NO;
+    Method m = class_getInstanceMethod(cls, selector);
+    if (!m) return NO;
+    if (outOrigIMP) {
+        *outOrigIMP = method_getImplementation(m);
+    }
+    IMP prev = method_setImplementation(m, newIMP);
+    if (outOrigIMP && prev) {
+        *outOrigIMP = prev;
+    }
+    return YES;
+}
+
+static BOOL LeadInstallSparkleNeutralization(void) {
+    Class cls = objc_getClass("SPUUpdater");
+    if (!cls) {
+        return NO;
+    }
+    BOOL ok = YES;
+    ok &= LeadInstallOptionalSwizzle(cls,
+                                     @selector(initWithHostBundle:applicationBundle:userDriver:delegate:),
+                                     (IMP)LeadSwizzledSparkleInit,
+                                     (IMP *)&sOrigSparkleInitIMP);
+    ok &= LeadInstallOptionalSwizzle(cls, @selector(startUpdater:), (IMP)LeadSwizzledSparkleStartUpdater, NULL);
+    ok &= LeadInstallOptionalSwizzle(cls, @selector(checkForUpdates), (IMP)LeadSwizzledSparkleCheckForUpdates, NULL);
+    LeadInstallOptionalSwizzle(cls, @selector(checkForUpdatesInBackground), (IMP)LeadSwizzledSparkleNoOpVoid, NULL);
+    LeadInstallOptionalSwizzle(cls, @selector(checkForUpdateInformation), (IMP)LeadSwizzledSparkleNoOpVoid, NULL);
+    LeadInstallOptionalSwizzle(cls, @selector(resetUpdateCycle), (IMP)LeadSwizzledSparkleNoOpVoid, NULL);
+    LeadInstallOptionalSwizzle(cls, @selector(resetUpdateCycleAfterShortDelay), (IMP)LeadSwizzledSparkleNoOpVoid, NULL);
+    LeadInstallOptionalSwizzle(cls, @selector(updaterTimerDidFire), (IMP)LeadSwizzledSparkleNoOpVoid, NULL);
+    LeadInstallOptionalSwizzle(cls, @selector(automaticallyChecksForUpdates), (IMP)LeadSwizzledSparkleReturnNO, NULL);
+    LeadInstallOptionalSwizzle(cls, @selector(automaticallyDownloadsUpdates), (IMP)LeadSwizzledSparkleReturnNO, NULL);
+    LeadInstallOptionalSwizzle(cls, @selector(canCheckForUpdates), (IMP)LeadSwizzledSparkleReturnNO, NULL);
+    LeadInstallOptionalSwizzle(cls, @selector(setAutomaticallyChecksForUpdates:), (IMP)LeadSwizzledSparkleNoOpBool, NULL);
+    LeadInstallOptionalSwizzle(cls, @selector(setAutomaticallyDownloadsUpdates:), (IMP)LeadSwizzledSparkleNoOpBool, NULL);
+    LeadInstallOptionalSwizzle(cls, @selector(clearFeedURLFromUserDefaults), (IMP)LeadSwizzledSparkleReturnNil, NULL);
+    return ok;
 }
 
 static void LeadLogABIEncodings(void) {
@@ -642,10 +756,11 @@ static void LeadMacInit(void) {
                                       @selector(initWithDeviceModelName:),
                                       (IMP)LeadSwizzledInitDeviceModel,
                                       (IMP *)&sOrigInitDeviceModelIMP);
+        BOOL okSparkle = LeadInstallSparkleNeutralization();
 
         LeadMacLog(@"LeadMac",
-                   [NSString stringWithFormat:@"Hooks installed: MTRequest=%d MTRequestMessageService=%d MTApiEnvironment=%d",
-                    ok1, ok2, ok3],
+                   [NSString stringWithFormat:@"Hooks installed: MTRequest=%d MTRequestMessageService=%d MTApiEnvironment=%d SPUUpdater=%d",
+                    ok1, ok2, ok3, okSparkle],
                    YES);
 
         if (LeadProbeOnlyEnabled()) {
